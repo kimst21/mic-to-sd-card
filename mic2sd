@@ -1,0 +1,328 @@
+#include <Arduino.h>      // ESP32 Arduino 기본 함수 사용을 위한 라이브러리
+#include <FS.h>           // 파일 시스템 제어용 라이브러리
+#include <SD.h>           // SD 카드 제어 라이브러리
+#include <SPI.h>          // SPI 통신 라이브러리
+#include "driver/i2s.h"   // ESP32 I2S 오디오 드라이버 라이브러리
+
+// =========================
+// 기본 설정
+// =========================
+#define FILENAME "/voice.wav"   // 저장될 WAV 파일 이름
+
+#define SAMPLE_RATE 16000       // 녹음 샘플링 속도 16KHz
+#define GAIN 4                  // 마이크 입력 증폭 배수
+
+// 버튼 / LED
+#define BUTTON_PIN 07           // 녹음 시작 버튼 GPIO
+#define LED_PIN    41           // 상태 표시 LED GPIO
+
+// INMP441 I2S 핀
+#define I2S_WS  41              // I2S Word Select(LRCLK) 핀
+#define I2S_SCK 42              // I2S Serial Clock(BCLK) 핀
+#define I2S_SD  38              // I2S 데이터 입력 핀
+
+// SD 카드 SPI 핀
+#define SD_CS   10              // SD 카드 CS 핀
+#define SD_MOSI 11              // SPI MOSI 핀
+#define SD_SCK  12              // SPI SCK 핀
+#define SD_MISO 13              // SPI MISO 핀
+
+#define I2S_PORT I2S_NUM_0      // 사용할 I2S 포트 번호
+
+SPIClass sdSPI(HSPI);           // HSPI 객체 생성
+File audioFile;                 // WAV 파일 객체 생성
+
+// =========================
+// WAV 헤더 작성
+// =========================
+void writeWavHeader(File &file, uint32_t dataSize) {
+
+  uint32_t fileSize = dataSize + 36;    // WAV 전체 파일 크기 계산
+  uint32_t sampleRate = SAMPLE_RATE;    // 샘플링 속도 저장
+  uint32_t byteRate = SAMPLE_RATE * 2;  // 초당 데이터 전송량 계산
+  uint16_t blockAlign = 2;              // 블록 정렬 크기
+  uint16_t bitsPerSample = 16;          // 샘플 비트 수
+  uint16_t audioFormat = 1;             // PCM 포맷
+  uint16_t numChannels = 1;             // 모노 채널
+  uint32_t subChunk1Size = 16;          // fmt 청크 크기
+
+  file.seek(0);                         // 파일 시작 위치로 이동
+
+  file.write((const uint8_t *)"RIFF", 4);      // RIFF 헤더 기록
+  file.write((uint8_t *)&fileSize, 4);         // 파일 크기 기록
+  file.write((const uint8_t *)"WAVE", 4);      // WAVE 포맷 기록
+
+  file.write((const uint8_t *)"fmt ", 4);      // fmt 청크 기록
+  file.write((uint8_t *)&subChunk1Size, 4);    // fmt 청크 크기 기록
+  file.write((uint8_t *)&audioFormat, 2);      // PCM 형식 기록
+  file.write((uint8_t *)&numChannels, 2);      // 채널 수 기록
+  file.write((uint8_t *)&sampleRate, 4);       // 샘플링 속도 기록
+  file.write((uint8_t *)&byteRate, 4);         // Byte Rate 기록
+  file.write((uint8_t *)&blockAlign, 2);       // 블록 정렬 기록
+  file.write((uint8_t *)&bitsPerSample, 2);    // 비트 수 기록
+
+  file.write((const uint8_t *)"data", 4);      // data 청크 시작
+  file.write((uint8_t *)&dataSize, 4);         // 실제 오디오 데이터 크기 기록
+}
+
+// =========================
+// I2S 초기화
+// =========================
+bool initI2S() {
+
+  i2s_config_t i2s_config = {
+
+    .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX), // I2S 마스터 수신 모드
+    .sample_rate = SAMPLE_RATE,                          // 샘플링 속도 설정
+    .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,       // 16비트 샘플 사용
+    .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,        // 왼쪽 채널만 사용
+    .communication_format = I2S_COMM_FORMAT_STAND_I2S,  // 표준 I2S 포맷 사용
+    .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,           // 인터럽트 레벨 설정
+    .dma_buf_count = 8,                                 // DMA 버퍼 개수
+    .dma_buf_len = 512,                                 // DMA 버퍼 길이
+    .use_apll = false,                                  // APLL 사용 안함
+    .tx_desc_auto_clear = false,                        // TX 자동 클리어 안함
+    .fixed_mclk = 0                                     // MCLK 미사용
+  };
+
+  i2s_pin_config_t pin_config = {
+
+    .bck_io_num = I2S_SCK,              // BCLK 핀 설정
+    .ws_io_num = I2S_WS,                // LRCLK 핀 설정
+    .data_out_num = I2S_PIN_NO_CHANGE,  // 출력 미사용
+    .data_in_num = I2S_SD               // 데이터 입력 핀 설정
+  };
+
+  esp_err_t err;                        // 에러 저장 변수
+
+  err = i2s_driver_install(I2S_PORT, &i2s_config, 0, NULL); // I2S 드라이버 설치
+
+  if (err != ESP_OK) {
+
+    Serial.println("I2S 드라이버 설치 실패"); // 설치 실패 메시지 출력
+    return false;
+  }
+
+  err = i2s_set_pin(I2S_PORT, &pin_config); // I2S 핀 설정
+
+  if (err != ESP_OK) {
+
+    Serial.println("I2S 핀 설정 실패"); // 핀 설정 실패 메시지 출력
+    i2s_driver_uninstall(I2S_PORT);     // 드라이버 제거
+    return false;
+  }
+
+  i2s_zero_dma_buffer(I2S_PORT);        // DMA 버퍼 초기화
+  return true;                          // 성공 반환
+}
+
+// =========================
+// I2S 종료
+// =========================
+void deinitI2S() {
+
+  i2s_driver_uninstall(I2S_PORT);       // I2S 드라이버 제거
+}
+
+// =========================
+// SD 카드 초기화
+// =========================
+bool initSDCard() {
+
+  sdSPI.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS); // SPI 시작
+
+  if (!SD.begin(SD_CS, sdSPI)) {
+
+    Serial.println("SD 카드 초기화 실패"); // SD 초기화 실패 메시지
+    return false;
+  }
+
+  uint8_t cardType = SD.cardType(); // 카드 타입 읽기
+
+  if (cardType == CARD_NONE) {
+
+    Serial.println("SD 카드가 없습니다."); // 카드 없음 메시지
+    return false;
+  }
+
+  Serial.print("SD Card Type: "); // 카드 타입 출력
+
+  if (cardType == CARD_MMC) {
+
+    Serial.println("MMC");
+
+  } else if (cardType == CARD_SD) {
+
+    Serial.println("SDSC");
+
+  } else if (cardType == CARD_SDHC) {
+
+    Serial.println("SDHC");
+
+  } else {
+
+    Serial.println("UNKNOWN");
+  }
+
+  uint64_t cardSize = SD.cardSize() / (1024 * 1024); // 카드 용량 계산
+
+  Serial.print("SD Card Size: ");
+  Serial.print(cardSize);
+  Serial.println("MB");
+
+  Serial.println("SD 카드 초기화 완료"); // 초기화 완료 메시지
+  return true;
+}
+
+// =========================
+// 녹음 함수
+// =========================
+void recordAudio() {
+
+  uint32_t dataSize = 0;      // 저장된 데이터 크기
+  int16_t buffer[2048];       // 오디오 버퍼
+  size_t bytesRead = 0;       // 읽은 바이트 수
+
+  if (SD.exists(FILENAME)) {
+
+    SD.remove(FILENAME);      // 기존 파일 삭제
+  }
+
+  audioFile = SD.open(FILENAME, FILE_WRITE); // 새 WAV 파일 생성
+
+  if (!audioFile) {
+
+    Serial.println("파일 생성 실패"); // 파일 생성 실패 메시지
+    return;
+  }
+
+  writeWavHeader(audioFile, 0); // 임시 WAV 헤더 작성
+
+  if (!initI2S()) {
+
+    audioFile.close();          // 실패 시 파일 닫기
+    return;
+  }
+
+  digitalWrite(LED_PIN, HIGH); // LED ON
+  Serial.println("녹음중... 버튼을 떼면 저장됩니다.");
+
+  while (digitalRead(BUTTON_PIN) == LOW) {
+
+    esp_err_t result = i2s_read(
+
+      I2S_PORT,
+      buffer,
+      sizeof(buffer),
+      &bytesRead,
+      100 / portTICK_PERIOD_MS
+    );
+
+    if (result == ESP_OK && bytesRead > 0) {
+
+      int samples = bytesRead / 2; // 샘플 개수 계산
+
+      for (int i = 0; i < samples; i++) {
+
+        int32_t sample = buffer[i]; // 샘플 읽기
+
+        sample = sample * GAIN;     // 마이크 게인 증폭
+
+        if (sample > 32767) {
+
+          sample = 32767;           // 최대값 제한
+
+        } else if (sample < -32768) {
+
+          sample = -32768;          // 최소값 제한
+        }
+
+        buffer[i] = (int16_t)sample; // 버퍼에 다시 저장
+      }
+
+      audioFile.write((uint8_t *)buffer, bytesRead); // SD 카드에 기록
+      dataSize += bytesRead;                         // 데이터 크기 누적
+    }
+
+    yield();   // RTOS 작업 양보
+    delay(1);  // CPU 안정화
+  }
+
+  deinitI2S(); // I2S 종료
+
+  writeWavHeader(audioFile, dataSize); // 최종 WAV 헤더 수정
+  audioFile.close();                   // 파일 닫기
+
+  digitalWrite(LED_PIN, LOW);          // LED OFF
+
+  float sec = dataSize / (float)(SAMPLE_RATE * 2); // 녹음 시간 계산
+
+  Serial.println("녹음완료");
+
+  Serial.print("파일: ");
+  Serial.println(FILENAME);
+
+  Serial.print("녹음시간: ");
+  Serial.print(sec, 1);
+  Serial.println("초");
+}
+
+// =========================
+// SETUP
+// =========================
+void setup() {
+
+  Serial.begin(115200); // 시리얼 시작
+  delay(1000);          // 초기 안정화 대기
+
+  pinMode(BUTTON_PIN, INPUT_PULLUP); // 버튼 입력 설정
+  pinMode(LED_PIN, OUTPUT);          // LED 출력 설정
+
+  digitalWrite(LED_PIN, LOW);        // LED OFF
+
+  Serial.println("ESP32-S3 I2S WAV Recorder");
+
+  Serial.println("BUTTON = GPIO07");
+  Serial.println("LED = GPIO41");
+
+  Serial.println("INMP441: WS=GPIO41, SCK=GPIO42, SD=GPIO38");
+
+  Serial.println("SD: CS=GPIO10, MOSI=GPIO11, SCK=GPIO12, MISO=GPIO13");
+
+  if (!initSDCard()) {
+
+    Serial.println("SD 카드 문제로 정지합니다.");
+
+    while (1) {
+
+      delay(1000); // 무한 정지
+    }
+  }
+
+  Serial.println("녹음버튼을 누르세요");
+}
+
+// =========================
+// LOOP
+// =========================
+void loop() {
+
+  static int lastState = HIGH; // 이전 버튼 상태 저장
+
+  int currentState = digitalRead(BUTTON_PIN); // 현재 버튼 상태 읽기
+
+  if (currentState == LOW && lastState == HIGH) {
+
+    delay(50); // 디바운스 처리
+
+    if (digitalRead(BUTTON_PIN) == LOW) {
+
+      recordAudio(); // 녹음 시작
+
+      Serial.println("녹음버튼을 누르세요");
+    }
+  }
+
+  lastState = currentState; // 현재 상태 저장
+  delay(10);                // CPU 안정화
+}
