@@ -14,7 +14,7 @@
 
 // 버튼 / LED
 #define BUTTON_PIN 07           // 녹음 시작 버튼 GPIO
-#define LED_PIN    41           // 상태 표시 LED GPIO
+#define LED_PIN    06           // 상태 표시 LED GPIO
 
 // INMP441 I2S 핀
 #define I2S_WS  41              // I2S Word Select(LRCLK) 핀
